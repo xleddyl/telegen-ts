@@ -1,3 +1,5 @@
+import { Readable } from 'stream'
+import * as FormData from 'form-data'
 import { TelegenTS } from '../core/TelegenTS'
 
 const mockRequest = jest.fn()
@@ -114,6 +116,103 @@ describe('TelegenTS.makeRequest', () => {
          expect(err.error.code).toBe(400)
          expect(err.error.description).toBe('Bad Request')
       }
+   })
+})
+
+describe('TelegenTS file uploads', () => {
+   let bot: TelegenTS
+
+   const bodyOf = async (form: FormData) =>
+      new Promise<string>((resolve, reject) => {
+         const chunks: Buffer[] = []
+         form.on('data', (chunk: Buffer | string) => chunks.push(Buffer.from(chunk)))
+         form.on('end', () => resolve(Buffer.concat(chunks).toString()))
+         form.on('error', reject)
+         form.resume()
+      })
+
+   beforeEach(() => {
+      bot = new TelegenTS({ token: VALID_TOKEN, retries: 3, retryDelay: 0 })
+      mockRequest.mockReset()
+   })
+
+   test('sends a Node readable stream as multipart with a filename', async () => {
+      mockRequest.mockResolvedValueOnce({ data: { ok: true, result: { message_id: 1 } } })
+
+      await bot.sendVideo({ chat_id: 1, video: Readable.from([Buffer.from('video-bytes')]) }, { supports_streaming: true })
+
+      const config = mockRequest.mock.calls[0][0]
+      expect(config.data).toBeInstanceOf(FormData)
+      expect(config.headers['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+      const body = await bodyOf(config.data)
+      expect(body).toContain('name="video"; filename="video"')
+      expect(body).toContain('video-bytes')
+      expect(body).toContain('name="supports_streaming"')
+      expect(body).toContain('name="chat_id"')
+   })
+
+   test('sends a Buffer with a filename', async () => {
+      mockRequest.mockResolvedValueOnce({ data: { ok: true, result: { message_id: 1 } } })
+
+      await bot.sendDocument({ chat_id: 1, document: Buffer.from('doc-bytes') }, { reply_parameters: { message_id: 7 } })
+
+      const body = await bodyOf(mockRequest.mock.calls[0][0].data)
+      expect(body).toContain('name="document"; filename="document"')
+      expect(body).toContain('{"message_id":7}')
+   })
+
+   test('sends a Blob with its name and type', async () => {
+      mockRequest.mockResolvedValueOnce({ data: { ok: true, result: { message_id: 1 } } })
+      const file = new File([Buffer.from('blob-bytes')], 'clip.mp4', { type: 'video/mp4' })
+
+      await bot.sendVideo({ chat_id: 1, video: file })
+
+      const body = await bodyOf(mockRequest.mock.calls[0][0].data)
+      expect(body).toContain('filename="clip.mp4"')
+      expect(body).toContain('Content-Type: video/mp4')
+      expect(body).toContain('blob-bytes')
+   })
+
+   test('does not retry a request that uploads a stream', async () => {
+      mockRequest.mockRejectedValue(new Error('socket hang up'))
+
+      await expect(bot.sendVideo({ chat_id: 1, video: Readable.from([Buffer.from('x')]) })).rejects.toBeDefined()
+      expect(mockRequest).toHaveBeenCalledTimes(1)
+   })
+
+   test('builds a new form for each retry of a Buffer upload', async () => {
+      mockRequest.mockRejectedValueOnce(new Error('socket hang up'))
+      mockRequest.mockResolvedValueOnce({ data: { ok: true, result: { message_id: 1 } } })
+
+      await bot.sendDocument({ chat_id: 1, document: Buffer.from('x') })
+
+      expect(mockRequest).toHaveBeenCalledTimes(2)
+      expect(mockRequest.mock.calls[0][0].data).not.toBe(mockRequest.mock.calls[1][0].data)
+   })
+})
+
+describe('TelegenTS long polling', () => {
+   let bot: TelegenTS
+
+   beforeEach(() => {
+      bot = new TelegenTS({ token: VALID_TOKEN, retries: 1, retryDelay: 0 })
+      mockRequest.mockReset()
+   })
+
+   test('extends the request timeout by the getUpdates polling timeout', async () => {
+      mockRequest.mockResolvedValueOnce({ data: { ok: true, result: [] } })
+
+      await bot.getUpdates({ timeout: 50 })
+
+      expect(mockRequest).toHaveBeenCalledWith(expect.objectContaining({ timeout: 80000 }))
+   })
+
+   test('keeps the default timeout for other methods', async () => {
+      mockRequest.mockResolvedValueOnce({ data: { ok: true, result: true } })
+
+      await bot.makeRequest('sendMessage', { chat_id: 1, text: 'x', timeout: 50 })
+
+      expect(mockRequest.mock.calls[0][0].timeout).toBeUndefined()
    })
 })
 

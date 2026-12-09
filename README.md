@@ -101,13 +101,23 @@ poll(handler)
 
 ### Sending a media file
 
-If you want you can send files whenever the API specifies that the method accepts an `InputFile` type as parameter. To do so please use `fs.createReadStream(path)` (I've not tested other methods for uploading files so you'll need to experiment)
+Whenever the API accepts an `InputFile`, you can pass a Node `Readable` stream (for example `fs.createReadStream(path)`), a `Buffer`, a `Blob`/`File` or a web `ReadableStream`. The request is sent as `multipart/form-data`.
 
 ```ts
 import * as fs from 'fs'
 
-const img = fs.createReadStream('./testimg.png')
-await bot.sendPhoto(img, msg.chat.id)
+await bot.sendPhoto({ chat_id: msg.chat.id, photo: fs.createReadStream('./testimg.png') })
+await bot.sendVideo({ chat_id: msg.chat.id, video: new File([buffer], 'clip.mp4', { type: 'video/mp4' }) }, { supports_streaming: true })
+```
+
+A request that uploads a stream is not retried, because a stream can be read only once. Use a `Buffer` or a `Blob` if you need retries.
+
+### Long polling
+
+When you call `getUpdates` with a `timeout`, the HTTP timeout of that request is extended by the same amount, so long polling works with the default config.
+
+```ts
+const updates = await bot.getUpdates<Types.Update[]>({ offset, timeout: 50 })
 ```
 
 ---

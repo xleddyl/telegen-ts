@@ -1,6 +1,7 @@
 import { Methods } from './telegram/autogen-methods'
 import axios, { AxiosInstance, AxiosError, AxiosRequestConfig } from 'axios'
 import * as FormData from 'form-data'
+import { Readable } from 'stream'
 
 type TelegramResponse<T> = {
    ok: boolean
@@ -56,36 +57,76 @@ export class TelegenTS extends Methods {
       return new Promise((resolve) => setTimeout(resolve, ms))
    }
 
-   private isFormData(data: any): boolean {
-      return (
-         data instanceof FormData ||
-         (data &&
-            Object.values(data).some(
-               (value) => value instanceof Buffer || value instanceof Blob || value instanceof ReadableStream,
-            ))
-      )
+   private isWebStream(value: unknown): value is ReadableStream {
+      return typeof ReadableStream !== 'undefined' && value instanceof ReadableStream
    }
 
-   private formatRequestData(body?: any, extra?: any): any {
-      const data = { ...body, ...extra }
+   private isBlob(value: unknown): value is Blob {
+      return typeof Blob !== 'undefined' && value instanceof Blob
+   }
 
-      if (this.isFormData(data)) {
-         const formData = new FormData()
+   private isOneShotStream(value: unknown): boolean {
+      return value instanceof Readable || this.isWebStream(value)
+   }
 
-         for (const [key, value] of Object.entries(data)) {
-            if (value !== undefined && value !== null) {
-               if (typeof value === 'object' && !(value instanceof Buffer) && !(value instanceof Blob)) {
-                  formData.append(key, JSON.stringify(value))
-               } else {
-                  formData.append(key, value)
-               }
-            }
-         }
+   private isFile(value: unknown): boolean {
+      return value instanceof Buffer || this.isBlob(value) || this.isOneShotStream(value)
+   }
 
-         return formData
+   private isFormData(data: any): boolean {
+      return data instanceof FormData || (data && Object.values(data).some((value) => this.isFile(value)))
+   }
+
+   private async appendFile(formData: FormData, key: string, value: unknown): Promise<void> {
+      if (value instanceof Buffer) {
+         formData.append(key, value, { filename: key })
+         return
       }
 
-      return data
+      if (this.isBlob(value)) {
+         const name = (value as Blob & { name?: string }).name
+         formData.append(key, Buffer.from(await value.arrayBuffer()), {
+            filename: name || key,
+            ...(value.type && { contentType: value.type }),
+         })
+         return
+      }
+
+      const stream = this.isWebStream(value) ? Readable.fromWeb(value as any) : (value as Readable)
+      const hasPath = typeof (stream as Readable & { path?: unknown }).path === 'string'
+      formData.append(key, stream, hasPath ? undefined : { filename: key })
+   }
+
+   private async formatRequestData(data: any): Promise<any> {
+      if (!this.isFormData(data) || data instanceof FormData) {
+         return data
+      }
+
+      const formData = new FormData()
+
+      for (const [key, value] of Object.entries(data)) {
+         if (value === undefined || value === null) continue
+
+         if (this.isFile(value)) {
+            await this.appendFile(formData, key, value)
+         } else if (typeof value === 'object') {
+            formData.append(key, JSON.stringify(value))
+         } else {
+            formData.append(key, String(value))
+         }
+      }
+
+      return formData
+   }
+
+   private requestTimeout(methodName: string, data: any): number | undefined {
+      const pollingTimeout = methodName === 'getUpdates' ? Number(data?.timeout) : NaN
+
+      if (!Number.isFinite(pollingTimeout) || pollingTimeout <= 0) {
+         return undefined
+      }
+
+      return (this.client.defaults.timeout ?? this.config.timeout) + pollingTimeout * 1000
    }
 
    private handleError(error: unknown, methodName: string): never {
@@ -120,22 +161,25 @@ export class TelegenTS extends Methods {
 
    public async makeRequest(methodName: string, body?: any, extra?: any): Promise<any> {
       let lastError: unknown
-      const data = this.formatRequestData(body, extra)
-      const config: AxiosRequestConfig = {
-         method: body === undefined ? 'get' : 'post',
-         url: `/${methodName}`,
-         ...(data && { data }),
-      }
+      const payload = body === undefined && extra === undefined ? undefined : { ...body, ...extra }
+      const canRetry = !(payload && Object.values(payload).some((value) => this.isOneShotStream(value)))
+      const attempts = canRetry ? this.config.retries : 1
+      const timeout = this.requestTimeout(methodName, payload)
 
-      if (data instanceof FormData) {
-         config.headers = {
-            ...config.headers,
-            ...data.getHeaders(),
-         }
-      }
-
-      for (let attempt = 1; attempt <= this.config.retries; attempt++) {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
          try {
+            const data = await this.formatRequestData(payload)
+            const config: AxiosRequestConfig = {
+               method: body === undefined ? 'get' : 'post',
+               url: `/${methodName}`,
+               ...(data && { data }),
+               ...(timeout !== undefined && { timeout }),
+            }
+
+            if (data instanceof FormData) {
+               config.headers = data.getHeaders()
+            }
+
             const response = await this.client.request<TelegramResponse<any>>(config)
 
             if (!response.data.ok) {
@@ -150,7 +194,7 @@ export class TelegenTS extends Methods {
                break
             }
 
-            if (attempt < this.config.retries) {
+            if (attempt < attempts) {
                await this.sleep(this.config.retryDelay * attempt)
                continue
             }
